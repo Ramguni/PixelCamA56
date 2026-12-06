@@ -127,7 +127,7 @@ class PixelCameraController(private val context: Context) {
         }
 
         val imgCapture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setFlashMode(flashMode)
             .build()
         imageCapture = imgCapture
@@ -258,15 +258,15 @@ class PixelCameraController(private val context: Context) {
         onStep: (Int, Int) -> Unit
     ): List<Bitmap> {
         val offsets = listOf(
-            (baseEv - 6).coerceIn(minEv, maxEv),
             baseEv.coerceIn(minEv, maxEv),
-            (baseEv + 5).coerceIn(minEv, maxEv)
+            (baseEv + 4).coerceIn(minEv, maxEv),
+            (baseEv - 4).coerceIn(minEv, maxEv)
         )
         val frames = mutableListOf<Bitmap>()
         try {
             offsets.forEachIndexed { idx, ev ->
                 setExposureIndex(ev)
-                delay(180) // Allow Samsung AE to settle
+                delay(360)
                 onStep(idx + 1, offsets.size)
                 frames.add(captureSingleBitmap())
             }

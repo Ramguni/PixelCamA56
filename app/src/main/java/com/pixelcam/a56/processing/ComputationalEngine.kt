@@ -66,7 +66,7 @@ object ComputationalEngine {
         if (frames.isEmpty()) throw IllegalArgumentException("No frames to fuse")
         if (frames.size == 1) return@withContext frames.first().copy(Bitmap.Config.ARGB_8888, true)
 
-        val base = normalizeSize(frames[0], 2048)
+        val base = normalizeSize(frames[0], 3000)
         val w = base.width
         val h = base.height
         val n = w * h
@@ -136,7 +136,7 @@ object ComputationalEngine {
     suspend fun stackNightFrames(frames: List<Bitmap>, astroMode: Boolean = false): Bitmap =
         withContext(Dispatchers.Default) {
             if (frames.isEmpty()) throw IllegalArgumentException("No frames to stack")
-            val base = normalizeSize(frames[0], 2048)
+            val base = normalizeSize(frames[0], 3000)
             val w = base.width
             val h = base.height
             val n = w * h
@@ -236,7 +236,7 @@ object ComputationalEngine {
         blurStrength: Float = 0.65f,
         portraitLight: Boolean = true
     ): Bitmap = withContext(Dispatchers.Default) {
-        val work = normalizeSize(src, 2048)
+        val work = normalizeSize(src, 3000)
         val w = work.width
         val h = work.height
 
@@ -248,9 +248,8 @@ object ComputationalEngine {
         val maskValues = FloatArray(mw * mh)
         buf.asFloatBuffer().get(maskValues)
 
-        // Generate creamy background bokeh via downscale + multi-pass box blur + upscale
-        val blurRadius = (6 + (blurStrength * 18f)).toInt().coerceIn(4, 24)
-        val blurredBg = fastBoxBlur(work, blurRadius)
+        val blurRadius = (6 + (blurStrength * 16f)).toInt().coerceIn(4, 22)
+        val blurredBg = maskedBackgroundBlur(work, maskValues, mw, mh, blurRadius)
 
         val fgPx = IntArray(w * h)
         val bgPx = IntArray(w * h)
@@ -258,10 +257,9 @@ object ComputationalEngine {
         blurredBg.getPixels(bgPx, 0, w, 0, 0, w, h)
 
         val outPx = IntArray(w * h)
-        val sx = mw.toFloat() / w.toFloat()
-        val sy = mh.toFloat() / h.toFloat()
+        val sx = (mw - 1).toFloat() / max(1, w - 1).toFloat()
+        val sy = (mh - 1).toFloat() / max(1, h - 1).toFloat()
 
-        // Find subject center for Portrait Light directional lift
         var sumX = 0.0
         var sumY = 0.0
         var fgCount = 0.0
@@ -277,17 +275,26 @@ object ComputationalEngine {
         }
         val lightCx = if (fgCount > 50) (sumX / fgCount).toFloat() else w * 0.5f
         val lightCy = if (fgCount > 50) (sumY / fgCount).toFloat() * 0.85f else h * 0.35f
-        val lightRadius = max(w, h) * 0.42f
+        val lightRadius = max(w, h) * 0.45f
 
         for (y in 0 until h) {
-            val my = (y * sy).toInt().coerceIn(0, mh - 1)
+            val fy = y * sy
+            val y0 = fy.toInt().coerceIn(0, mh - 1)
+            val y1 = min(mh - 1, y0 + 1)
+            val wy = fy - y0
             val rowOff = y * w
-            val mRowOff = my * mw
             for (x in 0 until w) {
-                val mx = (x * sx).toInt().coerceIn(0, mw - 1)
-                // Smoothstep alpha edge for natural hair/shoulder feathering
-                val rawAlpha = maskValues[mRowOff + mx]
-                val t = ((rawAlpha - 0.25f) / 0.55f).coerceIn(0f, 1f)
+                val fx = x * sx
+                val x0 = fx.toInt().coerceIn(0, mw - 1)
+                val x1 = min(mw - 1, x0 + 1)
+                val wx = fx - x0
+                val m00 = maskValues[y0 * mw + x0]
+                val m10 = maskValues[y0 * mw + x1]
+                val m01 = maskValues[y1 * mw + x0]
+                val m11 = maskValues[y1 * mw + x1]
+                val rawAlpha = (m00 * (1f - wx) + m10 * wx) * (1f - wy) +
+                    (m01 * (1f - wx) + m11 * wx) * wy
+                val t = ((rawAlpha - 0.35f) / 0.45f).coerceIn(0f, 1f)
                 val alpha = t * t * (3f - 2f * t)
 
                 val idx = rowOff + x
@@ -298,15 +305,15 @@ object ComputationalEngine {
                 var fg = ((f shr 8) and 0xFF).toFloat()
                 var fb = (f and 0xFF).toFloat()
 
-                if (portraitLight && alpha > 0.2f) {
+                if (portraitLight && alpha > 0.25f) {
                     val dx = x - lightCx
                     val dy = y - lightCy
                     val dist = sqrt(dx * dx + dy * dy)
                     val falloff = (1f - (dist / lightRadius)).coerceIn(0f, 1f)
-                    val boost = 1f + 0.16f * falloff * falloff * alpha
-                    fr = (fr * boost).coerceAtMost(255f)
-                    fg = (fg * boost).coerceAtMost(255f)
-                    fb = (fb * boost).coerceAtMost(255f)
+                    val lift = 0.08f * falloff * falloff * alpha
+                    fr = (fr + (255f - fr) * lift).coerceAtMost(255f)
+                    fg = (fg + (255f - fg) * lift).coerceAtMost(255f)
+                    fb = (fb + (255f - fb) * lift).coerceAtMost(255f)
                 }
 
                 val br = ((b shr 16) and 0xFF).toFloat()
@@ -532,8 +539,8 @@ object ComputationalEngine {
         for (i in 0..255) {
             var v = (i / 255f).pow(gamma)
             if (profile == ColorProfile.PIXEL_NATURAL || profile == ColorProfile.PIXEL_VIBRANT) {
-                // Subtle Pixel S-curve: clean blacks + crisp midtone micro-contrast
-                v = v + 0.045f * kotlin.math.sin((v - 0.5f) * Math.PI.toFloat())
+                val lifted = (v * 1.04f) / (1f + 0.04f * v)
+                v = lifted.coerceIn(0f, 1f)
             }
             lut[i] = (v.coerceIn(0f, 1f) * 255f).toInt()
         }
@@ -627,6 +634,93 @@ object ComputationalEngine {
         }
         canvas.drawBitmap(target, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
         return out
+    }
+
+    private fun maskedBackgroundBlur(
+        src: Bitmap,
+        maskValues: FloatArray,
+        mw: Int,
+        mh: Int,
+        radius: Int
+    ): Bitmap {
+        val dw = (src.width / 4).coerceAtLeast(16)
+        val dh = (src.height / 4).coerceAtLeast(16)
+        val small = Bitmap.createScaledBitmap(src, dw, dh, true)
+        val r = (radius / 2).coerceIn(2, 12)
+        val px = IntArray(dw * dh)
+        small.getPixels(px, 0, dw, 0, 0, dw, dh)
+
+        val bgW = FloatArray(dw * dh)
+        val sx = mw.toFloat() / dw.toFloat()
+        val sy = mh.toFloat() / dh.toFloat()
+        for (y in 0 until dh) {
+            val my = (y * sy).toInt().coerceIn(0, mh - 1)
+            for (x in 0 until dw) {
+                val mx = (x * sx).toInt().coerceIn(0, mw - 1)
+                bgW[y * dw + x] = (1f - maskValues[my * mw + mx]).coerceIn(0f, 1f)
+            }
+        }
+
+        val rArr = FloatArray(dw * dh)
+        val gArr = FloatArray(dw * dh)
+        val bArr = FloatArray(dw * dh)
+        val wArr = FloatArray(dw * dh)
+        for (i in px.indices) {
+            val wgt = bgW[i]
+            val c = px[i]
+            rArr[i] = ((c shr 16) and 0xFF) * wgt
+            gArr[i] = ((c shr 8) and 0xFF) * wgt
+            bArr[i] = (c and 0xFF) * wgt
+            wArr[i] = wgt
+        }
+
+        val rTmp = FloatArray(dw * dh)
+        val gTmp = FloatArray(dw * dh)
+        val bTmp = FloatArray(dw * dh)
+        val wTmp = FloatArray(dw * dh)
+
+        repeat(2) {
+            for (y in 0 until dh) {
+                val row = y * dw
+                for (x in 0 until dw) {
+                    var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+                    val x0 = max(0, x - r)
+                    val x1 = min(dw - 1, x + r)
+                    for (kx in x0..x1) {
+                        val idx = row + kx
+                        sr += rArr[idx]; sg += gArr[idx]; sb += bArr[idx]; sw += wArr[idx]
+                    }
+                    rTmp[row + x] = sr; gTmp[row + x] = sg; bTmp[row + x] = sb; wTmp[row + x] = sw
+                }
+            }
+            for (x in 0 until dw) {
+                for (y in 0 until dh) {
+                    var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+                    val y0 = max(0, y - r)
+                    val y1 = min(dh - 1, y + r)
+                    for (ky in y0..y1) {
+                        val idx = ky * dw + x
+                        sr += rTmp[idx]; sg += gTmp[idx]; sb += bTmp[idx]; sw += wTmp[idx]
+                    }
+                    val idx = y * dw + x
+                    rArr[idx] = sr; gArr[idx] = sg; bArr[idx] = sb; wArr[idx] = sw
+                }
+            }
+        }
+
+        for (i in px.indices) {
+            if (wArr[i] > 0.01f) {
+                val inv = 1f / wArr[i]
+                val ro = (rArr[i] * inv).toInt().coerceIn(0, 255)
+                val go = (gArr[i] * inv).toInt().coerceIn(0, 255)
+                val bo = (bArr[i] * inv).toInt().coerceIn(0, 255)
+                px[i] = (0xFF shl 24) or (ro shl 16) or (go shl 8) or bo
+            }
+        }
+        small.setPixels(px, 0, dw, 0, 0, dw, dh)
+        val upscaled = Bitmap.createScaledBitmap(small, src.width, src.height, true)
+        small.recycle()
+        return upscaled
     }
 
     private fun fastBoxBlur(src: Bitmap, radius: Int): Bitmap {

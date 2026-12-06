@@ -264,11 +264,18 @@ class MainActivity : ComponentActivity() {
                     }
 
                     CaptureMode.NIGHT_SIGHT -> {
-                        val frames = cameraController.captureBurst(count = 6, intervalMs = 90L) { step, total ->
-                            uiState = uiState.copy(
-                                statusBanner = "Night Sight frame $step/$total — hold steady",
-                                progressFraction = step.toFloat() / (total + 1)
-                            )
+                        val nightEv = (uiState.maxExposure * 0.6f).toInt().coerceIn(uiState.minExposure, uiState.maxExposure)
+                        cameraController.setExposureIndex(nightEv)
+                        delay(300)
+                        val frames = try {
+                            cameraController.captureBurst(count = 6, intervalMs = 120L) { step, total ->
+                                uiState = uiState.copy(
+                                    statusBanner = "Night Sight frame $step/$total — hold steady",
+                                    progressFraction = step.toFloat() / (total + 1)
+                                )
+                            }
+                        } finally {
+                            cameraController.setExposureIndex(uiState.exposureIndex)
                         }
                         uiState = uiState.copy(statusBanner = "Aligning & stacking Night Sight...")
                         val stacked = ComputationalEngine.stackNightFrames(frames, astroMode = false)
