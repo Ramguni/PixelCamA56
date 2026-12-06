@@ -1,0 +1,712 @@
+package com.pixelcam.a56.processing
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.pixelcam.a56.model.ColorProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sqrt
+
+/**
+ * Pure-Kotlin computational photography pipeline designed for devices with
+ * LIMITED Camera2 API (no RAW capture), such as the Samsung Galaxy A56 5G.
+ *
+ * Implements:
+ * 1. Mertens-style Multi-Exposure HDR Fusion (-EV / 0EV / +EV)
+ * 2. Aligned Multi-Frame Night Sight Stacking & Denoising
+ * 3. Star-Preserving Astrophotography Stacking
+ * 4. Offline ML Kit Portrait Bokeh + Portrait Light
+ * 5. Long Exposure Temporal Averaging & ML Action Pan
+ * 6. Top Shot Laplacian Sharpness Selection
+ * 7. Guided Panorama Feather-Blended Stitching
+ * 8. Pixel-style Tone Curve, Shadow Lift, Warmth & Color Profile
+ */
+object ComputationalEngine {
+
+    private val segmenter by lazy {
+        val opts = SelfieSegmenterOptions.Builder()
+            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+            .build()
+        Segmentation.getClient(opts)
+    }
+
+    /**
+     * Downscales oversized 12MP+ bitmaps to a fast working resolution (~2400px long edge)
+     * so multi-frame pixel loops stay responsive and avoid OOM on 8GB phones.
+     */
+    fun normalizeSize(src: Bitmap, maxEdge: Int = 2200): Bitmap {
+        val w = src.width
+        val h = src.height
+        val longest = max(w, h)
+        if (longest <= maxEdge) return src
+        val scale = maxEdge.toFloat() / longest.toFloat()
+        return Bitmap.createScaledBitmap(
+            src,
+            (w * scale).toInt().coerceAtLeast(1),
+            (h * scale).toInt().coerceAtLeast(1),
+            true
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. HDR+ Alternative: Mertens-Style Multi-Exposure Fusion
+    // -----------------------------------------------------------------------
+    suspend fun fuseHdrExposureBracket(frames: List<Bitmap>): Bitmap = withContext(Dispatchers.Default) {
+        if (frames.isEmpty()) throw IllegalArgumentException("No frames to fuse")
+        if (frames.size == 1) return@withContext frames.first().copy(Bitmap.Config.ARGB_8888, true)
+
+        val base = normalizeSize(frames[0], 2048)
+        val w = base.width
+        val h = base.height
+        val n = w * h
+
+        val aligned = frames.mapIndexed { idx, bmp ->
+            val scaled = if (bmp.width == w && bmp.height == h) bmp else Bitmap.createScaledBitmap(bmp, w, h, true)
+            if (idx == 0) scaled else alignTranslation(base, scaled)
+        }
+
+        val rAcc = FloatArray(n)
+        val gAcc = FloatArray(n)
+        val bAcc = FloatArray(n)
+        val wAcc = FloatArray(n)
+        val pixels = IntArray(n)
+
+        for (bmp in aligned) {
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in 0 until n) {
+                val c = pixels[i]
+                val r = ((c shr 16) and 0xFF) / 255f
+                val g = ((c shr 8) and 0xFF) / 255f
+                val b = (c and 0xFF) / 255f
+
+                // Well-exposedness Gaussian centered at 0.5 (sigma = 0.22)
+                val er = exp(-((r - 0.5f) * (r - 0.5f)) / 0.0968f)
+                val eg = exp(-((g - 0.5f) * (g - 0.5f)) / 0.0968f)
+                val eb = exp(-((b - 0.5f) * (b - 0.5f)) / 0.0968f)
+                val exposedness = er * eg * eb
+
+                // Saturation weight
+                val mean = (r + g + b) / 3f
+                val sat = sqrt(((r - mean) * (r - mean) + (g - mean) * (g - mean) + (b - mean) * (b - mean)) / 3f)
+
+                // Local contrast approximation using horizontal neighbor
+                val left = if (i > 0) pixels[i - 1] else c
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                val leftLuma = (0.299f * ((left shr 16) and 0xFF) +
+                    0.587f * ((left shr 8) and 0xFF) +
+                    0.114f * (left and 0xFF)) / 255f
+                val contrast = abs(luma - leftLuma) + 0.05f
+
+                val weight = (exposedness * (0.65f + sat * 0.8f) * (0.7f + contrast * 1.5f)) + 1e-4f
+                rAcc[i] += r * weight
+                gAcc[i] += g * weight
+                bAcc[i] += b * weight
+                wAcc[i] += weight
+            }
+        }
+
+        val outPixels = IntArray(n)
+        for (i in 0 until n) {
+            val invW = 1f / wAcc[i]
+            val r = (rAcc[i] * invW * 255f).toInt().coerceIn(0, 255)
+            val g = (gAcc[i] * invW * 255f).toInt().coerceIn(0, 255)
+            val b = (bAcc[i] * invW * 255f).toInt().coerceIn(0, 255)
+            outPixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPixels, 0, w, 0, 0, w, h)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Night Sight Alternative: Aligned Multi-Frame Stacking + Shadow Lift
+    // -----------------------------------------------------------------------
+    suspend fun stackNightFrames(frames: List<Bitmap>, astroMode: Boolean = false): Bitmap =
+        withContext(Dispatchers.Default) {
+            if (frames.isEmpty()) throw IllegalArgumentException("No frames to stack")
+            val base = normalizeSize(frames[0], 2048)
+            val w = base.width
+            val h = base.height
+            val n = w * h
+
+            val basePx = IntArray(n)
+            base.getPixels(basePx, 0, w, 0, 0, w, h)
+
+            val rSum = FloatArray(n)
+            val gSum = FloatArray(n)
+            val bSum = FloatArray(n)
+            val wSum = FloatArray(n)
+            val maxLuma = FloatArray(n)
+            val starR = IntArray(n)
+            val starG = IntArray(n)
+            val starB = IntArray(n)
+
+            val tmpPx = IntArray(n)
+            for ((idx, rawFrame) in frames.withIndex()) {
+                val scaled = if (rawFrame.width == w && rawFrame.height == h) {
+                    rawFrame
+                } else {
+                    Bitmap.createScaledBitmap(rawFrame, w, h, true)
+                }
+                val aligned = if (idx == 0) scaled else alignTranslation(base, scaled)
+                aligned.getPixels(tmpPx, 0, w, 0, 0, w, h)
+
+                for (i in 0 until n) {
+                    val c = tmpPx[i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+
+                    // Robust temporal weight: reject moving ghosts that differ strongly from base
+                    val bc = basePx[i]
+                    val diff = abs(r - ((bc shr 16) and 0xFF)) +
+                        abs(g - ((bc shr 8) and 0xFF)) +
+                        abs(b - (bc and 0xFF))
+                    val weight = if (idx == 0) 1.0f else exp(-(diff * diff) / 5200f)
+
+                    rSum[i] += r * weight
+                    gSum[i] += g * weight
+                    bSum[i] += b * weight
+                    wSum[i] += weight
+
+                    if (astroMode) {
+                        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                        if (luma > maxLuma[i]) {
+                            maxLuma[i] = luma
+                            starR[i] = r
+                            starG[i] = g
+                            starB[i] = b
+                        }
+                    }
+                }
+            }
+
+            // Adaptive shadow lift for Night Sight; deeper sky + crisp stars for Astro
+            val gamma = if (astroMode) 0.88f else 0.76f
+            val outPx = IntArray(n)
+            for (i in 0 until n) {
+                val invW = 1f / max(wSum[i], 1e-3f)
+                var r = (rSum[i] * invW) / 255f
+                var g = (gSum[i] * invW) / 255f
+                var b = (bSum[i] * invW) / 255f
+
+                if (astroMode) {
+                    // Blend in star peaks where point brightness exceeds averaged sky
+                    val avgLuma = (0.299f * r + 0.587f * g + 0.114f * b) * 255f
+                    if (maxLuma[i] - avgLuma > 28f) {
+                        r = r * 0.45f + (starR[i] / 255f) * 0.55f
+                        g = g * 0.45f + (starG[i] / 255f) * 0.55f
+                        b = b * 0.45f + (starB[i] / 255f) * 0.55f
+                    }
+                }
+
+                // Gamma shadow lift + highlight roll-off
+                r = r.coerceIn(0f, 1f).pow(gamma)
+                g = g.coerceIn(0f, 1f).pow(gamma)
+                b = b.coerceIn(0f, 1f).pow(gamma)
+
+                val ro = (r * 255f).toInt().coerceIn(0, 255)
+                val go = (g * 255f).toInt().coerceIn(0, 255)
+                val bo = (b * 255f).toInt().coerceIn(0, 255)
+                outPx[i] = (0xFF shl 24) or (ro shl 16) or (go shl 8) or bo
+            }
+
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                setPixels(outPx, 0, w, 0, 0, w, h)
+            }
+        }
+
+    // -----------------------------------------------------------------------
+    // 3. Portrait Mode + Portrait Light (Offline ML Kit Subject Segmentation)
+    // -----------------------------------------------------------------------
+    suspend fun applyPortraitBokehAndLight(
+        src: Bitmap,
+        blurStrength: Float = 0.65f,
+        portraitLight: Boolean = true
+    ): Bitmap = withContext(Dispatchers.Default) {
+        val work = normalizeSize(src, 2048)
+        val w = work.width
+        val h = work.height
+
+        val mask = segmenter.process(InputImage.fromBitmap(work, 0)).await()
+        val mw = mask.width
+        val mh = mask.height
+        val buf = mask.buffer
+        buf.rewind()
+        val maskValues = FloatArray(mw * mh)
+        buf.get(maskValues)
+
+        // Generate creamy background bokeh via downscale + multi-pass box blur + upscale
+        val blurRadius = (6 + (blurStrength * 18f)).toInt().coerceIn(4, 24)
+        val blurredBg = fastBoxBlur(work, blurRadius)
+
+        val fgPx = IntArray(w * h)
+        val bgPx = IntArray(w * h)
+        work.getPixels(fgPx, 0, w, 0, 0, w, h)
+        blurredBg.getPixels(bgPx, 0, w, 0, 0, w, h)
+
+        val outPx = IntArray(w * h)
+        val sx = mw.toFloat() / w.toFloat()
+        val sy = mh.toFloat() / h.toFloat()
+
+        // Find subject center for Portrait Light directional lift
+        var sumX = 0.0
+        var sumY = 0.0
+        var fgCount = 0.0
+        for (y in 0 until mh step 2) {
+            for (x in 0 until mw step 2) {
+                val conf = maskValues[y * mw + x]
+                if (conf > 0.6f) {
+                    sumX += x / sx
+                    sumY += y / sy
+                    fgCount += 1.0
+                }
+            }
+        }
+        val lightCx = if (fgCount > 50) (sumX / fgCount).toFloat() else w * 0.5f
+        val lightCy = if (fgCount > 50) (sumY / fgCount).toFloat() * 0.85f else h * 0.35f
+        val lightRadius = max(w, h) * 0.42f
+
+        for (y in 0 until h) {
+            val my = (y * sy).toInt().coerceIn(0, mh - 1)
+            val rowOff = y * w
+            val mRowOff = my * mw
+            for (x in 0 until w) {
+                val mx = (x * sx).toInt().coerceIn(0, mw - 1)
+                // Smoothstep alpha edge for natural hair/shoulder feathering
+                val rawAlpha = maskValues[mRowOff + mx]
+                val t = ((rawAlpha - 0.25f) / 0.55f).coerceIn(0f, 1f)
+                val alpha = t * t * (3f - 2f * t)
+
+                val idx = rowOff + x
+                val f = fgPx[idx]
+                val b = bgPx[idx]
+
+                var fr = ((f shr 16) and 0xFF).toFloat()
+                var fg = ((f shr 8) and 0xFF).toFloat()
+                var fb = (f and 0xFF).toFloat()
+
+                if (portraitLight && alpha > 0.2f) {
+                    val dx = x - lightCx
+                    val dy = y - lightCy
+                    val dist = sqrt(dx * dx + dy * dy)
+                    val falloff = (1f - (dist / lightRadius)).coerceIn(0f, 1f)
+                    val boost = 1f + 0.16f * falloff * falloff * alpha
+                    fr = (fr * boost).coerceAtMost(255f)
+                    fg = (fg * boost).coerceAtMost(255f)
+                    fb = (fb * boost).coerceAtMost(255f)
+                }
+
+                val br = ((b shr 16) and 0xFF).toFloat()
+                val bg = ((b shr 8) and 0xFF).toFloat()
+                val bb = (b and 0xFF).toFloat()
+
+                val r = (fr * alpha + br * (1f - alpha)).toInt().coerceIn(0, 255)
+                val g = (fg * alpha + bg * (1f - alpha)).toInt().coerceIn(0, 255)
+                val bl = (fb * alpha + bb * (1f - alpha)).toInt().coerceIn(0, 255)
+                outPx[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+            }
+        }
+
+        blurredBg.recycle()
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Long Exposure & Action Pan
+    // -----------------------------------------------------------------------
+    suspend fun blendLongExposure(frames: List<Bitmap>, actionPan: Boolean): Bitmap =
+        withContext(Dispatchers.Default) {
+            if (frames.isEmpty()) throw IllegalArgumentException("No frames")
+            val base = normalizeSize(frames[0], 1920)
+            val w = base.width
+            val h = base.height
+            val n = w * h
+
+            if (actionPan) {
+                // Keep foreground subject crisp using ML segmentation + horizontal motion blur on background
+                val mask = segmenter.process(InputImage.fromBitmap(base, 0)).await()
+                val mw = mask.width
+                val mh = mask.height
+                val buf = mask.buffer
+                buf.rewind()
+                val maskValues = FloatArray(mw * mh)
+                buf.get(maskValues)
+
+                val motionBg = horizontalMotionBlur(base, radius = 26)
+                val fgPx = IntArray(n)
+                val bgPx = IntArray(n)
+                base.getPixels(fgPx, 0, w, 0, 0, w, h)
+                motionBg.getPixels(bgPx, 0, w, 0, 0, w, h)
+
+                val outPx = IntArray(n)
+                val sx = mw.toFloat() / w.toFloat()
+                val sy = mh.toFloat() / h.toFloat()
+                for (y in 0 until h) {
+                    val my = (y * sy).toInt().coerceIn(0, mh - 1)
+                    for (x in 0 until w) {
+                        val mx = (x * sx).toInt().coerceIn(0, mw - 1)
+                        val alpha = ((maskValues[my * mw + mx] - 0.3f) / 0.45f).coerceIn(0f, 1f)
+                        val idx = y * w + x
+                        val f = fgPx[idx]
+                        val b = bgPx[idx]
+                        val r = (((f shr 16) and 0xFF) * alpha + ((b shr 16) and 0xFF) * (1f - alpha)).toInt()
+                        val g = (((f shr 8) and 0xFF) * alpha + ((b shr 8) and 0xFF) * (1f - alpha)).toInt()
+                        val bl = ((f and 0xFF) * alpha + (b and 0xFF) * (1f - alpha)).toInt()
+                        outPx[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                    }
+                }
+                motionBg.recycle()
+                return@withContext Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                    setPixels(outPx, 0, w, 0, 0, w, h)
+                }
+            }
+
+            // Pure temporal average across burst frames (silky water / light trails)
+            val rSum = IntArray(n)
+            val gSum = IntArray(n)
+            val bSum = IntArray(n)
+            val px = IntArray(n)
+            val count = frames.size
+
+            for (raw in frames) {
+                val bmp = if (raw.width == w && raw.height == h) raw else Bitmap.createScaledBitmap(raw, w, h, true)
+                bmp.getPixels(px, 0, w, 0, 0, w, h)
+                for (i in 0 until n) {
+                    val c = px[i]
+                    rSum[i] += (c shr 16) and 0xFF
+                    gSum[i] += (c shr 8) and 0xFF
+                    bSum[i] += c and 0xFF
+                }
+            }
+
+            val outPx = IntArray(n)
+            for (i in 0 until n) {
+                val r = (rSum[i] / count).coerceIn(0, 255)
+                val g = (gSum[i] / count).coerceIn(0, 255)
+                val b = (bSum[i] / count).coerceIn(0, 255)
+                outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                setPixels(outPx, 0, w, 0, 0, w, h)
+            }
+        }
+
+    // -----------------------------------------------------------------------
+    // 5. Top Shot: Laplacian Variance Sharpness Picker
+    // -----------------------------------------------------------------------
+    suspend fun selectSharpestFrame(frames: List<Bitmap>): Bitmap = withContext(Dispatchers.Default) {
+        if (frames.isEmpty()) throw IllegalArgumentException("No frames")
+        var best = frames.first()
+        var bestScore = -1.0
+
+        for (frame in frames) {
+            val score = computeSharpnessScore(frame)
+            if (score > bestScore) {
+                bestScore = score
+                best = frame
+            }
+        }
+        best.copy(Bitmap.Config.ARGB_8888, true)
+    }
+
+    private fun computeSharpnessScore(bmp: Bitmap): Double {
+        val small = Bitmap.createScaledBitmap(bmp, 320, 240, false)
+        val w = small.width
+        val h = small.height
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+
+        val luma = FloatArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            luma[i] = 0.299f * ((c shr 16) and 0xFF) +
+                0.587f * ((c shr 8) and 0xFF) +
+                0.114f * (c and 0xFF)
+        }
+
+        var sum = 0.0
+        var sumSq = 0.0
+        var count = 0
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val idx = y * w + x
+                val lap = -4f * luma[idx] + luma[idx - 1] + luma[idx + 1] + luma[idx - w] + luma[idx + w]
+                sum += lap
+                sumSq += lap * lap
+                count++
+            }
+        }
+        small.recycle()
+        val mean = sum / count
+        return (sumSq / count) - (mean * mean)
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Guided Panorama Feather-Blended Stitching
+    // -----------------------------------------------------------------------
+    suspend fun stitchPanorama(frames: List<Bitmap>): Bitmap = withContext(Dispatchers.Default) {
+        if (frames.isEmpty()) throw IllegalArgumentException("No panorama frames")
+        if (frames.size == 1) return@withContext frames.first().copy(Bitmap.Config.ARGB_8888, true)
+
+        val norm = frames.map { normalizeSize(it, 1280) }
+        val h = norm.first().height
+        val w = norm.first().width
+        val overlap = (w * 0.28f).toInt()
+        val step = w - overlap
+        val totalW = w + step * (norm.size - 1)
+
+        val result = Bitmap.createBitmap(totalW, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(result)
+        canvas.drawBitmap(norm[0], 0f, 0f, null)
+
+        val prevPx = IntArray(w * h)
+        val currPx = IntArray(w * h)
+
+        for (k in 1 until norm.size) {
+            val xOffset = k * step
+            val curr = norm[k]
+            // Draw non-overlapping right portion directly
+            val srcRect = android.graphics.Rect(overlap, 0, w, h)
+            val dstRect = android.graphics.Rect(xOffset + overlap, 0, xOffset + w, h)
+            canvas.drawBitmap(curr, srcRect, dstRect, null)
+
+            // Feather-blend overlap zone
+            result.getPixels(prevPx, 0, overlap, xOffset, 0, overlap, h)
+            curr.getPixels(currPx, 0, overlap, 0, 0, overlap, h)
+
+            val blendPx = IntArray(overlap * h)
+            for (y in 0 until h) {
+                val row = y * overlap
+                for (x in 0 until overlap) {
+                    val alpha = x.toFloat() / overlap.toFloat()
+                    val p = prevPx[row + x]
+                    val c = currPx[row + x]
+                    val r = (((p shr 16) and 0xFF) * (1f - alpha) + ((c shr 16) and 0xFF) * alpha).toInt()
+                    val g = (((p shr 8) and 0xFF) * (1f - alpha) + ((c shr 8) and 0xFF) * alpha).toInt()
+                    val b = ((p and 0xFF) * (1f - alpha) + (c and 0xFF) * alpha).toInt()
+                    blendPx[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            result.setPixels(blendPx, 0, overlap, xOffset, 0, overlap, h)
+        }
+        result
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Pixel Color Profile + Shadow Lift + Warmth
+    // -----------------------------------------------------------------------
+    suspend fun applyPixelColorProfile(
+        src: Bitmap,
+        profile: ColorProfile,
+        shadowLift: Float = 0f,
+        warmth: Float = 0f
+    ): Bitmap = withContext(Dispatchers.Default) {
+        if (profile == ColorProfile.STOCK && abs(shadowLift) < 0.02f && abs(warmth) < 0.02f) {
+            return@withContext src
+        }
+
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+
+        // Precompute 256-entry tone LUT for speed
+        val lut = IntArray(256)
+        val gamma = (1.0f - shadowLift * 0.35f).coerceIn(0.6f, 1.45f)
+        for (i in 0..255) {
+            var v = (i / 255f).pow(gamma)
+            if (profile == ColorProfile.PIXEL_NATURAL || profile == ColorProfile.PIXEL_VIBRANT) {
+                // Subtle Pixel S-curve: clean blacks + crisp midtone micro-contrast
+                v = v + 0.045f * kotlin.math.sin((v - 0.5f) * Math.PI.toFloat())
+            }
+            lut[i] = (v.coerceIn(0f, 1f) * 255f).toInt()
+        }
+
+        val satBoost = when (profile) {
+            ColorProfile.PIXEL_NATURAL -> 0.96f  // Tames Samsung oversaturation
+            ColorProfile.PIXEL_VIBRANT -> 1.12f
+            ColorProfile.BW_FILM -> 0.0f
+            ColorProfile.STOCK -> 1.0f
+        }
+        val warmR = 1f + warmth * 0.12f
+        val warmB = 1f - warmth * 0.12f
+
+        for (i in px.indices) {
+            val c = px[i]
+            var r = lut[(c shr 16) and 0xFF].toFloat()
+            var g = lut[(c shr 8) and 0xFF].toFloat()
+            var b = lut[c and 0xFF].toFloat()
+
+            // White-balance warmth shift (also slightly cools Samsung warm cast in Pixel Natural)
+            val naturalCool = if (profile == ColorProfile.PIXEL_NATURAL) 0.985f else 1f
+            r *= warmR * naturalCool
+            b *= warmB / naturalCool
+
+            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+            r = luma + (r - luma) * satBoost
+            g = luma + (g - luma) * satBoost
+            b = luma + (b - luma) * satBoost
+
+            val ro = r.toInt().coerceIn(0, 255)
+            val go = g.toInt().coerceIn(0, 255)
+            val bo = b.toInt().coerceIn(0, 255)
+            px[i] = (0xFF shl 24) or (ro shl 16) or (go shl 8) or bo
+        }
+
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(px, 0, w, 0, 0, w, h)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal Helpers: Fast Translation Alignment & Blur Filters
+    // -----------------------------------------------------------------------
+    private fun alignTranslation(ref: Bitmap, target: Bitmap): Bitmap {
+        val sw = 160
+        val sh = 120
+        val rSmall = Bitmap.createScaledBitmap(ref, sw, sh, false)
+        val tSmall = Bitmap.createScaledBitmap(target, sw, sh, false)
+        val rPx = IntArray(sw * sh)
+        val tPx = IntArray(sw * sh)
+        rSmall.getPixels(rPx, 0, sw, 0, 0, sw, sh)
+        tSmall.getPixels(tPx, 0, sw, 0, 0, sw, sh)
+        rSmall.recycle()
+        tSmall.recycle()
+
+        var bestDx = 0
+        var bestDy = 0
+        var bestErr = Long.MAX_VALUE
+        val search = 6
+
+        for (dy in -search..search) {
+            for (dx in -search..search) {
+                var err = 0L
+                for (y in search until sh - search step 2) {
+                    val ry = y * sw
+                    val ty = (y + dy) * sw
+                    for (x in search until sw - search step 2) {
+                        val rc = rPx[ry + x]
+                        val tc = tPx[ty + x + dx]
+                        val dr = ((rc shr 16) and 0xFF) - ((tc shr 16) and 0xFF)
+                        val dg = ((rc shr 8) and 0xFF) - ((tc shr 8) and 0xFF)
+                        err += abs(dr) + abs(dg)
+                    }
+                }
+                if (err < bestErr) {
+                    bestErr = err
+                    bestDx = dx
+                    bestDy = dy
+                }
+            }
+        }
+
+        if (bestDx == 0 && bestDy == 0) return target
+        val scaleX = ref.width.toFloat() / sw.toFloat()
+        val scaleY = ref.height.toFloat() / sh.toFloat()
+
+        val out = Bitmap.createBitmap(ref.width, ref.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val matrix = Matrix().apply {
+            postTranslate(-bestDx * scaleX, -bestDy * scaleY)
+        }
+        canvas.drawBitmap(target, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
+    private fun fastBoxBlur(src: Bitmap, radius: Int): Bitmap {
+        // Downscale 4x -> 2-pass separable box blur -> smooth upscale (fast & creamy lens bokeh)
+        val dw = (src.width / 4).coerceAtLeast(16)
+        val dh = (src.height / 4).coerceAtLeast(16)
+        val small = Bitmap.createScaledBitmap(src, dw, dh, true)
+        val r = (radius / 2).coerceIn(2, 12)
+        val px = IntArray(dw * dh)
+        val tmp = IntArray(dw * dh)
+        small.getPixels(px, 0, dw, 0, 0, dw, dh)
+
+        repeat(2) {
+            // Horizontal pass
+            for (y in 0 until dh) {
+                val row = y * dw
+                for (x in 0 until dw) {
+                    var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                    val x0 = max(0, x - r)
+                    val x1 = min(dw - 1, x + r)
+                    for (kx in x0..x1) {
+                        val c = px[row + kx]
+                        sr += (c shr 16) and 0xFF
+                        sg += (c shr 8) and 0xFF
+                        sb += c and 0xFF
+                        cnt++
+                    }
+                    tmp[row + x] = (0xFF shl 24) or ((sr / cnt) shl 16) or ((sg / cnt) shl 8) or (sb / cnt)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until dw) {
+                for (y in 0 until dh) {
+                    var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                    val y0 = max(0, y - r)
+                    val y1 = min(dh - 1, y + r)
+                    for (ky in y0..y1) {
+                        val c = tmp[ky * dw + x]
+                        sr += (c shr 16) and 0xFF
+                        sg += (c shr 8) and 0xFF
+                        sb += c and 0xFF
+                        cnt++
+                    }
+                    px[y * dw + x] = (0xFF shl 24) or ((sr / cnt) shl 16) or ((sg / cnt) shl 8) or (sb / cnt)
+                }
+            }
+        }
+        small.setPixels(px, 0, dw, 0, 0, dw, dh)
+        val upscaled = Bitmap.createScaledBitmap(small, src.width, src.height, true)
+        small.recycle()
+        return upscaled
+    }
+
+    private fun horizontalMotionBlur(src: Bitmap, radius: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h)
+        val out = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val step = 2
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                val x0 = max(0, x - radius)
+                val x1 = min(w - 1, x + radius)
+                var kx = x0
+                while (kx <= x1) {
+                    val c = px[row + kx]
+                    sr += (c shr 16) and 0xFF
+                    sg += (c shr 8) and 0xFF
+                    sb += c and 0xFF
+                    cnt++
+                    kx += step
+                }
+                out[row + x] = (0xFF shl 24) or ((sr / cnt) shl 16) or ((sg / cnt) shl 8) or (sb / cnt)
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(out, 0, w, 0, 0, w, h)
+        }
+    }
+}
