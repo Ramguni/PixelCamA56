@@ -436,10 +436,39 @@ fun PixelCameraScreen(
                 }
             }
 
+            // Smooth Zoom Slider
+            if (state.maxZoom > state.minZoom) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${"%.1f".format(state.zoomRatio)}x",
+                        color = PixelBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.width(42.dp)
+                    )
+                    Slider(
+                        value = state.zoomRatio.coerceIn(state.minZoom, state.maxZoom),
+                        onValueChange = onZoomChange,
+                        valueRange = state.minZoom..state.maxZoom,
+                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(
+                            thumbColor = PixelBlue,
+                            activeTrackColor = PixelBlue,
+                            inactiveTrackColor = Color(0x55FFFFFF)
+                        )
+                    )
+                }
+            }
+
             // Zoom Pills
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(vertical = 6.dp)
+                modifier = Modifier.padding(vertical = 4.dp)
             ) {
                 val presets = buildList {
                     if (state.minZoom < 0.9f) add(state.minZoom)

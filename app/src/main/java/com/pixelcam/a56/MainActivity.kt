@@ -246,6 +246,11 @@ class MainActivity : ComponentActivity() {
 
             try {
                 val resultBitmap: Bitmap = when (uiState.mode) {
+                    CaptureMode.PHOTO -> {
+                        uiState = uiState.copy(statusBanner = "Capturing photo...", progressFraction = 0.5f)
+                        cameraController.captureSingleBitmap()
+                    }
+
                     CaptureMode.HDR_PLUS -> {
                         val frames = cameraController.captureExposureBracket(
                             baseEv = uiState.exposureIndex,

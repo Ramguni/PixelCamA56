@@ -3,6 +3,7 @@ package com.pixelcam.a56.model
 import android.net.Uri
 
 enum class CaptureMode(val label: String, val subtitle: String) {
+    PHOTO("Photo", "Fast high-quality photo"),
     HDR_PLUS("HDR+", "3-shot Mertens exposure fusion"),
     NIGHT_SIGHT("Night", "6-frame aligned low-light stacking"),
     ASTRO("Astro", "12-frame tripod star stacking"),
@@ -41,7 +42,7 @@ enum class VideoQualityOption(val label: String) {
 }
 
 data class CameraUiState(
-    val mode: CaptureMode = CaptureMode.HDR_PLUS,
+    val mode: CaptureMode = CaptureMode.PHOTO,
     val isFrontCamera: Boolean = false,
     val zoomRatio: Float = 1.0f,
     val minZoom: Float = 1.0f,
