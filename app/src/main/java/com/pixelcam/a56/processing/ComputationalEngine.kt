@@ -246,7 +246,7 @@ object ComputationalEngine {
         val buf = mask.buffer
         buf.rewind()
         val maskValues = FloatArray(mw * mh)
-        buf.get(maskValues)
+        buf.asFloatBuffer().get(maskValues)
 
         // Generate creamy background bokeh via downscale + multi-pass box blur + upscale
         val blurRadius = (6 + (blurStrength * 18f)).toInt().coerceIn(4, 24)
@@ -345,7 +345,7 @@ object ComputationalEngine {
                 val buf = mask.buffer
                 buf.rewind()
                 val maskValues = FloatArray(mw * mh)
-                buf.get(maskValues)
+                buf.asFloatBuffer().get(maskValues)
 
                 val motionBg = horizontalMotionBlur(base, radius = 26)
                 val fgPx = IntArray(n)
