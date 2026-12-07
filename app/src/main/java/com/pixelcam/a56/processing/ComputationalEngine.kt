@@ -618,8 +618,98 @@ object ComputationalEngine {
             px[i] = (0xFF shl 24) or (ro shl 16) or (go shl 8) or bo
         }
 
+        denoiseChromaAndLightLuma(px, w, h)
+
         Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
             setPixels(px, 0, w, 0, 0, w, h)
+        }
+    }
+
+    private fun denoiseChromaAndLightLuma(px: IntArray, w: Int, h: Int) {
+        val n = w * h
+        val yArr = FloatArray(n)
+        val cbArr = FloatArray(n)
+        val crArr = FloatArray(n)
+
+        for (i in 0 until n) {
+            val c = px[i]
+            val r = ((c shr 16) and 0xFF).toFloat()
+            val g = ((c shr 8) and 0xFF).toFloat()
+            val b = (c and 0xFF).toFloat()
+            yArr[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            cbArr[i] = -0.168736f * r - 0.331264f * g + 0.5f * b
+            crArr[i] = 0.5f * r - 0.418688f * g - 0.081312f * b
+        }
+
+        // Separable 5-tap chroma filter: removes green/purple ISO color noise without blurring detail
+        val cbTmp = FloatArray(n)
+        val crTmp = FloatArray(n)
+        val cbOut = FloatArray(n)
+        val crOut = FloatArray(n)
+
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val x0 = max(0, x - 2)
+                val x1 = min(w - 1, x + 2)
+                var scb = 0f; var scr = 0f; var cnt = 0
+                for (kx in x0..x1) {
+                    scb += cbArr[row + kx]
+                    scr += crArr[row + kx]
+                    cnt++
+                }
+                cbTmp[row + x] = scb / cnt
+                crTmp[row + x] = scr / cnt
+            }
+        }
+        for (x in 0 until w) {
+            for (y in 0 until h) {
+                val y0 = max(0, y - 2)
+                val y1 = min(h - 1, y + 2)
+                var scb = 0f; var scr = 0f; var cnt = 0
+                for (ky in y0..y1) {
+                    val idx = ky * w + x
+                    scb += cbTmp[idx]
+                    scr += crTmp[idx]
+                    cnt++
+                }
+                val idx = y * w + x
+                cbOut[idx] = scb / cnt
+                crOut[idx] = scr / cnt
+            }
+        }
+
+        // Gentle edge-preserving luma clean (smooths fine flat-skin grain, preserves eyes & hair)
+        val yOut = yArr.copyOf()
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val idx = row + x
+                val yc = yArr[idx]
+                var sum = yc * 2f
+                var wSum = 2f
+                val neighbors = intArrayOf(idx - 1, idx + 1, idx - w, idx + w)
+                for (ni in neighbors) {
+                    val yn = yArr[ni]
+                    val diff = abs(yn - yc)
+                    if (diff < 14f) {
+                        val wt = 1f - (diff / 14f)
+                        sum += yn * wt
+                        wSum += wt
+                    }
+                }
+                yOut[idx] = sum / wSum
+            }
+        }
+
+        for (i in 0 until n) {
+            val yv = yOut[i]
+            val cb = cbOut[i]
+            val cr = crOut[i]
+            val r = (yv + 1.402f * cr).toInt().coerceIn(0, 255)
+            val g = (yv - 0.344136f * cb - 0.714136f * cr).toInt().coerceIn(0, 255)
+            val b = (yv + 1.772f * cb).toInt().coerceIn(0, 255)
+            px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
     }
 
