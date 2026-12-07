@@ -7,6 +7,8 @@ import android.graphics.Paint
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import com.pixelcam.a56.model.ColorProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
@@ -34,11 +36,51 @@ import kotlin.math.sqrt
  */
 object ComputationalEngine {
 
-    private val segmenter by lazy {
+    private val selfieSegmenter by lazy {
         val opts = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
             .build()
         Segmentation.getClient(opts)
+    }
+
+    private val subjectSegmenter by lazy {
+        val opts = SubjectSegmenterOptions.Builder()
+            .enableForegroundConfidenceMask()
+            .build()
+        SubjectSegmentation.getClient(opts)
+    }
+
+    private data class MaskData(val values: FloatArray, val width: Int, val height: Int)
+
+    private suspend fun computeSubjectMask(bitmap: Bitmap): MaskData {
+        val segBmp = normalizeSize(bitmap, 768)
+        return try {
+            val res = subjectSegmenter.process(InputImage.fromBitmap(segBmp, 0)).await()
+            val fBuf = res.foregroundConfidenceMask
+            if (fBuf != null) {
+                fBuf.rewind()
+                val arr = FloatArray(segBmp.width * segBmp.height)
+                fBuf.get(arr)
+                val out = MaskData(arr, segBmp.width, segBmp.height)
+                if (segBmp !== bitmap) segBmp.recycle()
+                out
+            } else {
+                if (segBmp !== bitmap) segBmp.recycle()
+                fallbackSelfieMask(bitmap)
+            }
+        } catch (_: Exception) {
+            if (segBmp !== bitmap) segBmp.recycle()
+            fallbackSelfieMask(bitmap)
+        }
+    }
+
+    private suspend fun fallbackSelfieMask(bitmap: Bitmap): MaskData {
+        val mask = selfieSegmenter.process(InputImage.fromBitmap(bitmap, 0)).await()
+        val buf = mask.buffer
+        buf.rewind()
+        val arr = FloatArray(mask.width * mask.height)
+        buf.asFloatBuffer().get(arr)
+        return MaskData(arr, mask.width, mask.height)
     }
 
     /**
@@ -240,13 +282,16 @@ object ComputationalEngine {
         val w = work.width
         val h = work.height
 
-        val mask = segmenter.process(InputImage.fromBitmap(work, 0)).await()
+        val mask = computeSubjectMask(work)
         val mw = mask.width
         val mh = mask.height
-        val buf = mask.buffer
-        buf.rewind()
-        val maskValues = FloatArray(mw * mh)
-        buf.asFloatBuffer().get(maskValues)
+        val maskValues = mask.values
+
+        var detectedFg = 0
+        for (v in maskValues) if (v > 0.5f) detectedFg++
+        if (detectedFg < (mw * mh * 0.02f)) {
+            return@withContext work.copy(Bitmap.Config.ARGB_8888, true)
+        }
 
         val blurRadius = (6 + (blurStrength * 16f)).toInt().coerceIn(4, 22)
         val blurredBg = maskedBackgroundBlur(work, maskValues, mw, mh, blurRadius)
@@ -346,13 +391,10 @@ object ComputationalEngine {
 
             if (actionPan) {
                 // Keep foreground subject crisp using ML segmentation + horizontal motion blur on background
-                val mask = segmenter.process(InputImage.fromBitmap(base, 0)).await()
+                val mask = computeSubjectMask(base)
                 val mw = mask.width
                 val mh = mask.height
-                val buf = mask.buffer
-                buf.rewind()
-                val maskValues = FloatArray(mw * mh)
-                buf.asFloatBuffer().get(maskValues)
+                val maskValues = mask.values
 
                 val motionBg = horizontalMotionBlur(base, radius = 26)
                 val fgPx = IntArray(n)

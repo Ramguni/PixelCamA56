@@ -78,6 +78,7 @@ dependencies {
 
     // Offline ML Kit Selfie/Subject Segmentation for Portrait & Action Pan
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

@@ -40,7 +40,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,6 +97,12 @@ fun PixelCameraScreen(
 ) {
     val context = LocalContext.current
     var focusRingPos by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(focusRingPos) {
+        if (focusRingPos != null) {
+            delay(1600)
+            focusRingPos = null
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -118,8 +128,23 @@ fun PixelCameraScreen(
                 }
         )
 
-        // 2. Framing Grid + Horizon Leveler
+        // 2. Framing Grid + Horizon Leveler + Tap-to-Focus Ring
         CompositionGridOverlay(gridMode = state.gridMode)
+        focusRingPos?.let { pos ->
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawCircle(
+                    color = Color(0xFFFDD663),
+                    radius = 58f,
+                    center = pos,
+                    style = Stroke(width = 4f)
+                )
+                drawCircle(
+                    color = Color(0xFFFDD663),
+                    radius = 6f,
+                    center = pos
+                )
+            }
+        }
         HorizonLevelerOverlay(rollDegrees = state.rollDegrees, pitchDegrees = state.pitchDegrees)
 
         // 3. Top Bar (Settings, Extension Badge, Flash, Sliders)

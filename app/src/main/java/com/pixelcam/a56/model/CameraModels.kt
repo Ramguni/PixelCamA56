@@ -52,7 +52,7 @@ data class CameraUiState(
     val maxExposure: Int = 12,
     val shadowLift: Float = 0.0f,        // -1.0f to +1.0f
     val warmth: Float = 0.0f,            // -1.0f to +1.0f
-    val portraitBlurStrength: Float = 0.65f,
+    val portraitBlurStrength: Float = 0.45f,
     val portraitLightEnabled: Boolean = true,
     val actionPanEnabled: Boolean = false,
     val colorProfile: ColorProfile = ColorProfile.PIXEL_NATURAL,
