@@ -123,9 +123,24 @@ object ComputationalEngine {
         val bAcc = FloatArray(n)
         val wAcc = FloatArray(n)
         val pixels = IntArray(n)
+        val refPixels = IntArray(n)
+        aligned[0].getPixels(refPixels, 0, w, 0, 0, w, h)
 
-        for (bmp in aligned) {
+        var refMeanSum = 0.0
+        for (i in 0 until n step 4) {
+            val c = refPixels[i]
+            refMeanSum += 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
+        }
+        val refMean = (refMeanSum / (n / 4.0)).toFloat().coerceAtLeast(1f)
+
+        for ((frameIdx, bmp) in aligned.withIndex()) {
             bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            var frameMeanSum = 0.0
+            for (i in 0 until n step 4) {
+                val c = pixels[i]
+                frameMeanSum += 0.299 * ((c shr 16) and 0xFF) + 0.587 * ((c shr 8) and 0xFF) + 0.114 * (c and 0xFF)
+            }
+            val gainRatio = refMean / (frameMeanSum / (n / 4.0)).toFloat().coerceAtLeast(1f)
             for (i in 0 until n) {
                 val c = pixels[i]
                 val r = ((c shr 16) and 0xFF) / 255f
@@ -150,7 +165,16 @@ object ComputationalEngine {
                     0.114f * (left and 0xFF)) / 255f
                 val contrast = abs(luma - leftLuma) + 0.05f
 
-                val weight = (exposedness * (0.65f + sat * 0.8f) * (0.7f + contrast * 1.5f)) + 1e-4f
+                val ghostGate = if (frameIdx == 0) {
+                    1.0f
+                } else {
+                    val rc = refPixels[i]
+                    val refLuma = (0.299f * ((rc shr 16) and 0xFF) + 0.587f * ((rc shr 8) and 0xFF) + 0.114f * (rc and 0xFF)) / 255f
+                    val normLuma = (luma * gainRatio).coerceIn(0f, 1f)
+                    val delta = abs(normLuma - refLuma)
+                    exp(-(delta * delta) / 0.018f)
+                }
+                val weight = (exposedness * (0.65f + sat * 0.8f) * (0.7f + contrast * 1.5f) * ghostGate) + if (frameIdx == 0) 0.02f else 1e-5f
                 rAcc[i] += r * weight
                 gAcc[i] += g * weight
                 bAcc[i] += b * weight
@@ -716,53 +740,104 @@ object ComputationalEngine {
     // -----------------------------------------------------------------------
     // Internal Helpers: Fast Translation Alignment & Blur Filters
     // -----------------------------------------------------------------------
+    private fun extractNormalizedEdges(bmp: Bitmap, sw: Int, sh: Int): FloatArray {
+        val small = Bitmap.createScaledBitmap(bmp, sw, sh, true)
+        val px = IntArray(sw * sh)
+        small.getPixels(px, 0, sw, 0, 0, sw, sh)
+        small.recycle()
+
+        val luma = FloatArray(sw * sh)
+        for (i in px.indices) {
+            val c = px[i]
+            luma[i] = 0.299f * ((c shr 16) and 0xFF) +
+                0.587f * ((c shr 8) and 0xFF) +
+                0.114f * (c and 0xFF)
+        }
+        val edges = FloatArray(sw * sh)
+        var sum = 0.0
+        for (y in 1 until sh - 1) {
+            val row = y * sw
+            for (x in 1 until sw - 1) {
+                val idx = row + x
+                val gx = abs(luma[idx + 1] - luma[idx - 1])
+                val gy = abs(luma[idx + sw] - luma[idx - sw])
+                val e = gx + gy
+                edges[idx] = e
+                sum += e
+            }
+        }
+        val mean = (sum / max(1, sw * sh)).toFloat().coerceAtLeast(1f)
+        for (i in edges.indices) edges[i] /= mean
+        return edges
+    }
+
     private fun alignTranslation(ref: Bitmap, target: Bitmap): Bitmap {
-        val sw = 160
-        val sh = 120
-        val rSmall = Bitmap.createScaledBitmap(ref, sw, sh, false)
-        val tSmall = Bitmap.createScaledBitmap(target, sw, sh, false)
-        val rPx = IntArray(sw * sh)
-        val tPx = IntArray(sw * sh)
-        rSmall.getPixels(rPx, 0, sw, 0, 0, sw, sh)
-        tSmall.getPixels(tPx, 0, sw, 0, 0, sw, sh)
-        rSmall.recycle()
-        tSmall.recycle()
+        val cw = 180
+        val ch = (cw.toFloat() * ref.height / ref.width).toInt().coerceAtLeast(90)
+        val rCoarse = extractNormalizedEdges(ref, cw, ch)
+        val tCoarse = extractNormalizedEdges(target, cw, ch)
 
-        var bestDx = 0
-        var bestDy = 0
-        var bestErr = Long.MAX_VALUE
-        val search = 6
-
-        for (dy in -search..search) {
-            for (dx in -search..search) {
-                var err = 0L
-                for (y in search until sh - search step 2) {
-                    val ry = y * sw
-                    val ty = (y + dy) * sw
-                    for (x in search until sw - search step 2) {
-                        val rc = rPx[ry + x]
-                        val tc = tPx[ty + x + dx]
-                        val dr = ((rc shr 16) and 0xFF) - ((tc shr 16) and 0xFF)
-                        val dg = ((rc shr 8) and 0xFF) - ((tc shr 8) and 0xFF)
-                        err += abs(dr) + abs(dg)
+        var cDx = 0
+        var cDy = 0
+        var cErr = Float.MAX_VALUE
+        val cSearch = 10
+        for (dy in -cSearch..cSearch) {
+            for (dx in -cSearch..cSearch) {
+                var err = 0f
+                for (y in cSearch + 1 until ch - cSearch - 1 step 2) {
+                    val ry = y * cw
+                    val ty = (y + dy) * cw
+                    for (x in cSearch + 1 until cw - cSearch - 1 step 2) {
+                        err += abs(rCoarse[ry + x] - tCoarse[ty + x + dx])
                     }
                 }
-                if (err < bestErr) {
-                    bestErr = err
-                    bestDx = dx
-                    bestDy = dy
+                if (err < cErr) {
+                    cErr = err
+                    cDx = dx
+                    cDy = dy
                 }
             }
         }
 
-        if (bestDx == 0 && bestDy == 0) return target
-        val scaleX = ref.width.toFloat() / sw.toFloat()
-        val scaleY = ref.height.toFloat() / sh.toFloat()
+        val fw = 900
+        val fh = (fw.toFloat() * ref.height / ref.width).toInt().coerceAtLeast(450)
+        val rFine = extractNormalizedEdges(ref, fw, fh)
+        val tFine = extractNormalizedEdges(target, fw, fh)
+
+        val initDx = (cDx * fw.toFloat() / cw.toFloat()).toInt()
+        val initDy = (cDy * fh.toFloat() / ch.toFloat()).toInt()
+        var fDx = initDx
+        var fDy = initDy
+        var fErr = Float.MAX_VALUE
+        val fSearch = 6
+        val margin = abs(initDx) + abs(initDy) + fSearch + 4
+
+        for (dy in (initDy - fSearch)..(initDy + fSearch)) {
+            for (dx in (initDx - fSearch)..(initDx + fSearch)) {
+                var err = 0f
+                for (y in margin until fh - margin step 4) {
+                    val ry = y * fw
+                    val ty = (y + dy) * fw
+                    for (x in margin until fw - margin step 4) {
+                        err += abs(rFine[ry + x] - tFine[ty + x + dx])
+                    }
+                }
+                if (err < fErr) {
+                    fErr = err
+                    fDx = dx
+                    fDy = dy
+                }
+            }
+        }
+
+        if (fDx == 0 && fDy == 0) return target
+        val scaleX = ref.width.toFloat() / fw.toFloat()
+        val scaleY = ref.height.toFloat() / fh.toFloat()
 
         val out = Bitmap.createBitmap(ref.width, ref.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val matrix = Matrix().apply {
-            postTranslate(-bestDx * scaleX, -bestDy * scaleY)
+            postTranslate(-fDx * scaleX, -fDy * scaleY)
         }
         canvas.drawBitmap(target, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
         return out
