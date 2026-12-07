@@ -303,14 +303,19 @@ class MainActivity : ComponentActivity() {
 
                     CaptureMode.PORTRAIT -> {
                         val raw = cameraController.captureSingleBitmap()
-                        uiState = uiState.copy(statusBanner = "Segmenting subject & applying bokeh...", progressFraction = 0.65f)
-                        val portrait = ComputationalEngine.applyPortraitBokehAndLight(
-                            src = raw,
-                            blurStrength = uiState.portraitBlurStrength,
-                            portraitLight = uiState.portraitLightEnabled
-                        )
-                        raw.recycle()
-                        portrait
+                        if (uiState.activeExtensionLabel.startsWith("Samsung Ext: Bokeh")) {
+                            uiState = uiState.copy(statusBanner = "Using Samsung hardware depth bokeh...", progressFraction = 0.8f)
+                            raw
+                        } else {
+                            uiState = uiState.copy(statusBanner = "Segmenting subject & applying bokeh...", progressFraction = 0.65f)
+                            val portrait = ComputationalEngine.applyPortraitBokehAndLight(
+                                src = raw,
+                                blurStrength = uiState.portraitBlurStrength,
+                                portraitLight = uiState.portraitLightEnabled
+                            )
+                            raw.recycle()
+                            portrait
+                        }
                     }
 
                     CaptureMode.LONG_EXPOSURE -> {

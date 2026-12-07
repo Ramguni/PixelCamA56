@@ -103,7 +103,7 @@ class PixelCameraController(private val context: Context) {
                 extLabel = when (desiredExt) {
                     ExtensionMode.HDR -> "Samsung Ext: HDR + Fusion"
                     ExtensionMode.NIGHT -> "Samsung Ext: Night + Stack"
-                    ExtensionMode.BOKEH -> "Samsung Ext: Bokeh + ML"
+                    ExtensionMode.BOKEH -> "Samsung Ext: Bokeh (Hardware)"
                     else -> "Software Engine"
                 }
             }
